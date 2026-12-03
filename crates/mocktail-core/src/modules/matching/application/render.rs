@@ -5,7 +5,9 @@ use crate::shared::http::Request;
 /// Render a response body, substituting `{{token}}` placeholders from the
 /// matched request. Supported tokens:
 /// `{{name}}` / `{{path.name}}` (captured path params), `{{query.name}}`,
-/// `{{header.name}}`, and `{{body}}` (the raw request body text). An unknown
+/// `{{header.name}}`, `{{body}}` (the raw request body text), and
+/// `{{body.name}}` (a field from a JSON body; dotted names index nested
+/// objects and arrays, e.g. `{{body.items.0.id}}`). An unknown
 /// token resolves to an empty string. Non-UTF-8 bodies are returned unchanged.
 pub fn render_body(body: &[u8], params: &[(String, String)], req: &Request) -> Vec<u8> {
     let Ok(text) = std::str::from_utf8(body) else {
@@ -45,11 +47,26 @@ fn resolve_token(token: &str, params: &[(String, String)], req: &Request) -> Str
         req.headers.get(name).unwrap_or("").to_string()
     } else if let Some(name) = token.strip_prefix("path.") {
         param(name)
+    } else if let Some(name) = token.strip_prefix("body.") {
+        // JSON field from the request body; dotted names index nested objects.
+        let pointer = format!("/{}", name.replace('.', "/"));
+        serde_json::from_slice::<serde_json::Value>(&req.body)
+            .ok()
+            .and_then(|v| v.pointer(&pointer).map(json_value_to_string))
+            .unwrap_or_default()
     } else if token == "body" {
         String::from_utf8_lossy(&req.body).into_owned()
     } else {
         // Bare token = captured path param (back-compatible).
         param(token)
+    }
+}
+
+/// String values render unquoted; everything else as its JSON text.
+fn json_value_to_string(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
     }
 }
 
@@ -93,6 +110,24 @@ mod tests {
             render_body(body, &params, &req()),
             br#"path=7 q=done h=acme b={"hello":"world"}"#.to_vec()
         );
+    }
+
+    #[test]
+    fn templating_body_json_field() {
+        assert_eq!(
+            render_body(b"hi {{body.hello}}", &[], &req()),
+            b"hi world".to_vec()
+        );
+        // Missing field resolves to empty.
+        assert_eq!(render_body(b"[{{body.nope}}]", &[], &req()), b"[]".to_vec());
+    }
+
+    #[test]
+    fn templating_body_json_array_index() {
+        let mut r = req();
+        r.body = br#"{"items":["a","b"],"n":[{"id":9}]}"#.to_vec();
+        assert_eq!(render_body(b"{{body.items.1}}", &[], &r), b"b".to_vec());
+        assert_eq!(render_body(b"{{body.n.0.id}}", &[], &r), b"9".to_vec());
     }
 
     #[test]
